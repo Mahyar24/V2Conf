@@ -1,4 +1,4 @@
-#! /usr/bin/env python3.9
+#!/usr/bin/env python3
 
 """
 This module is used for reading and writing configuration files.

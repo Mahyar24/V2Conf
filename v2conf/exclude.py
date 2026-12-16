@@ -1,4 +1,4 @@
-#! /usr/bin/env python3.9
+#!/usr/bin/env python3
 
 """
 This module helps you find leased IP addresses of a country and make sure that when

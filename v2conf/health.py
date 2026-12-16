@@ -1,4 +1,4 @@
-#! /usr/bin/env python3.9
+#!/usr/bin/env python3
 
 """
 In this module, we are going to check the health and performance of

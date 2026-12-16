@@ -4,7 +4,7 @@ V2Conf builds Xray or V2Ray configurations from JSON5 files, measures outbound p
 
 ## Installation and running
 
-Install with `pipx install v2conf` (Python 3.9 or newer). This README describes the current repository; the published 0.2.0 package predates the compatibility and activation changes below.
+Install with `pipx install v2conf` (Python 3.10 or newer). Python 3.9 users can use the previous `v2conf==0.2.0` release, which lacks the compatibility and activation changes below. This README describes the current repository.
 
 V2Conf's service-management mode requires a systemd host, an installed core, and administrator permissions to write the active configuration and restart the service. `v2conf --help` and `v2conf --version` do not require elevated privileges. Review the fragments before using an active configuration path.
 

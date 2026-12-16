@@ -1,4 +1,4 @@
-#! /usr/bin/env python3.9
+#!/usr/bin/env python3
 
 """
 Core binary discovery, version probing and configuration validation.

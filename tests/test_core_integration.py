@@ -12,6 +12,7 @@ Env vars:
 """
 
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -823,17 +825,13 @@ def _connect_proxy_handler(conn):
             pass
 
 
-@pytest.mark.skipif(not TARGET_XRAY, reason="set V2CONF_TEST_XRAY")
-def test_functional_loopback_probe_auth_and_precedence(
-    tmp_path, monkeypatch, unused_tcp_port
-):
-    """Isolated functional proof on the target core: the generated HTTP probe
-    inbound rejects unauthenticated requests (407) and accepts authenticated
-    ones (200 through the generated probe route), and the probe route precedes
-    a broad user rule that would otherwise capture that traffic. Loopback
-    only; synthetic credentials; processes and servers are cleaned up."""
-    import requests
-
+@contextlib.contextmanager
+def _functional_probe_fixture(tmp_path, monkeypatch, unused_tcp_port):
+    """Isolated functional fixture: loopback origin and CONNECT proxy servers,
+    a generated config with one HTTP probe inbound (synthetic credentials) and
+    a broad user rule that would otherwise capture loopback traffic, and the
+    target core running on that config. Processes and servers are cleaned up.
+    Yields the probe inbound definition and the probe/origin URLs."""
     from v2conf.configs import PROBE_INBOUND_PREFIX, make_conf
 
     origin_port, stop_origin = _start_server(_origin_handler)
@@ -902,9 +900,6 @@ def test_functional_loopback_probe_auth_and_precedence(
             for inbound in conf["inbounds"]
             if inbound["tag"] == f"{PROBE_INBOUND_PREFIX}edge"
         )
-        account = probe_inbound["settings"]["accounts"][0]
-        proxy_url = f"http://127.0.0.1:{probe_inbound['port']}"
-        origin_url = f"http://127.0.0.1:{origin_port}/"
 
         # Wait until the probe inbound accepts connections.
         deadline = 15
@@ -923,25 +918,12 @@ def test_functional_loopback_probe_auth_and_precedence(
                 deadline -= 0.25
         assert ready, "probe inbound never became ready"
 
-        # Auth failure: no Proxy-Authorization -> 407 from the core.
-        anonymous = requests.get(origin_url, proxies={"http": proxy_url}, timeout=10)
-        assert anonymous.status_code == 407
-
-        # Auth success through the probe route: 200 with the origin body. If
-        # the broad user rule had precedence, traffic would hit the blackhole
-        # outbound and this would not be a 200. The Proxy-Authorization header
-        # is set explicitly (requests' auth= does not emit it for proxies).
-        credential = base64.b64encode(
-            f"{account['user']}:{account['pass']}".encode()
-        ).decode()
-        authenticated = requests.get(
-            origin_url,
-            proxies={"http": proxy_url},
-            headers={"Proxy-Authorization": f"Basic {credential}"},
-            timeout=10,
+        yield SimpleNamespace(
+            proc=proc,
+            probe_inbound=probe_inbound,
+            proxy_url=f"http://127.0.0.1:{probe_inbound['port']}",
+            origin_url=f"http://127.0.0.1:{origin_port}/",
         )
-        assert authenticated.status_code == 200
-        assert authenticated.text == "ok"
     finally:
         if proc is not None:
             proc.terminate()
@@ -952,3 +934,84 @@ def test_functional_loopback_probe_auth_and_precedence(
                 proc.wait(timeout=5)
         stop_origin()
         stop_proxy()
+
+
+@pytest.mark.skipif(not TARGET_XRAY, reason="set V2CONF_TEST_XRAY")
+def test_functional_loopback_probe_auth_and_precedence(
+    tmp_path, monkeypatch, unused_tcp_port
+):
+    """Isolated functional proof on the target core: the generated HTTP probe
+    inbound rejects unauthenticated requests (407) and accepts authenticated
+    ones (200 through the generated probe route), and the probe route precedes
+    a broad user rule that would otherwise capture that traffic. Loopback
+    only; synthetic credentials; processes and servers are cleaned up."""
+    import requests
+
+    with _functional_probe_fixture(tmp_path, monkeypatch, unused_tcp_port) as fixture:
+        account = fixture.probe_inbound["settings"]["accounts"][0]
+
+        # Auth failure: no Proxy-Authorization -> 407 from the core.
+        anonymous = requests.get(
+            fixture.origin_url, proxies={"http": fixture.proxy_url}, timeout=10
+        )
+        assert anonymous.status_code == 407
+
+        # Auth success through the probe route: 200 with the origin body. If
+        # the broad user rule had precedence, traffic would hit the blackhole
+        # outbound and this would not be a 200. The Proxy-Authorization header
+        # is set explicitly (requests' auth= does not emit it for proxies).
+        credential = base64.b64encode(
+            f"{account['user']}:{account['pass']}".encode()
+        ).decode()
+        authenticated = requests.get(
+            fixture.origin_url,
+            proxies={"http": fixture.proxy_url},
+            headers={"Proxy-Authorization": f"Basic {credential}"},
+            timeout=10,
+        )
+        assert authenticated.status_code == 200
+        assert authenticated.text == "ok"
+
+
+@pytest.mark.skipif(not TARGET_XRAY, reason="set V2CONF_TEST_XRAY")
+def test_functional_loopback_aiohttp_check_health(
+    tmp_path, monkeypatch, unused_tcp_port
+):
+    """The real aiohttp-based check_health against the synthetic authenticated
+    probe route: one finite completed attempt proves the aiohttp upgrade still
+    emits Proxy-Authorization for proxy requests (without it the core answers
+    407, which scores NaN). aiohttp 3.14.5 deprecates proxy_auth but it still
+    works on the pinned version; only the inter-attempt delay is patched.
+    Loopback only; synthetic credentials; cleanup in the fixture."""
+    import asyncio
+    import math
+
+    from v2conf.health import check_health
+
+    with _functional_probe_fixture(tmp_path, monkeypatch, unused_tcp_port) as fixture:
+        account = fixture.probe_inbound["settings"]["accounts"][0]
+
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(delay, *args, **kwargs):
+            # Patch only the inter-attempt delay; delegate everything else.
+            return await real_sleep(0 if delay >= 5 else delay, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+        result = asyncio.run(
+            check_health(
+                "edge",
+                account["user"],
+                account["pass"],
+                fixture.proxy_url,
+                fixture.origin_url,
+                num_of_tries=1,
+                timeout=10,
+            )
+        )
+
+        values = result["edge"]
+        assert len(values) == 1, "the warm-up attempt must be discarded"
+        assert not math.isnan(values[0]), "the measured attempt did not complete"
+        assert values[0] > 0

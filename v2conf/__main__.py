@@ -1,4 +1,4 @@
-#! /usr/bin/env python3.9
+#!/usr/bin/env python3
 
 """
 This package helps you to create the configuration file for V2Ray automatically
@@ -12,7 +12,7 @@ Dependencies:
 Check out this Gist for detecting abnormal user traffic:
 https://gist.github.com/Mahyar24/d712a30a35576e5b8584c562e15e550c
 
-Compatible with Python 3.9+
+Compatible with Python 3.10+
 GitHub: https://github.com/Mahyar24/V2Conf
 Mahyar@Mahyar24.com, Sun Nov 13 2022
 """
@@ -62,7 +62,7 @@ from .core import (
 )
 from .health import rank_outbounds
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __author__ = "Mahyar Mahdavi"
 __email__ = "Mahyar@Mahyar24.com"
 __license__ = "GPLv3"
