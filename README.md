@@ -1,62 +1,69 @@
 # V2Conf
 
-V2Conf helps you build V2Ray configuration files automatically and evaluate and modify configuration rules based on outbound performance.
-## Installation & Running
+V2Conf builds Xray or V2Ray configurations from JSON5 files, measures outbound performance through authenticated loopback probes, and selects the outbound used for fallback routing.
+
+## Installation and running
+
+Install with `pipx install v2conf` (Python 3.9 or newer). This README describes the current repository; the published 0.2.0 package predates the compatibility and activation changes below.
+
+V2Conf's service-management mode requires a systemd host, an installed core, and administrator permissions to write the active configuration and restart the service. `v2conf --help` and `v2conf --version` do not require elevated privileges. Review the fragments before using an active configuration path.
+
+For Xray, for example, using a shell that can administer the service:
 
 ```bash
-sudo apt-get install pipx && pipx install --python python3.9 v2conf;
-sudo $(which v2conf) /home/ubuntu/confs -n 10 --no-geoip --country-code 'IR' --jalali --log-file /home/ubuntu/v2conf.log 
+v2conf ./confs --process-name xray \
+  --config-file /usr/local/etc/xray/config.json \
+  --num-of-tries 5 --sleep-time 900 \
+  --timeout-penalty 10 --ema 8,1.25
 ```
 
-## Recommended Usage
-```bash
-sudo $(which v2conf) /home/ubuntu/confs -n 5 -s 900 --timeout-penalty 10 --ema 8,1.25 --no-geoip --country-code 'IR' --log-level error --jalali -w "https://dl-cdn.alpinelinux.org/alpine/v3.17/releases/x86/alpine-minirootfs-3.17.1-x86.tar.gz" --log-file /home/ubuntu/v2conf.log 
-```
-With these flags and settings, V2Conf will download the selected file every 15 minutes (900 / 60 = 15) 10 times for each outbound.\
-V2Conf will print logs in Jalali date times in `/home/ubuntu/v2conf.log` and `stdout` simultaneously and it will exclude IPs for Iran. (useful for domestic Iranian VPSs) \
-`--timeout-penalty 15` makes the program to consider a failed test as a test with 15 seconds latency and based on exponential moving average of last `8` evaluations (past 2 hours) and weighting more importance on recent evaluations (`2` times for every new evaluation) choose the best outbound and route all data within that.\
-`--log-level error` indicates that **V2Ray** log level will be `error`.\
-For using it with `xray` you can specify `-c /usr/local/etc/xray/config.json` and `-p xray` flags.\
+For the default `v2ray` service use `v2conf ./confs`; the default output is `/usr/local/etc/v2ray/config.json`. By default the CLI looks up a binary named after the service (without `.service`) in `PATH`. For a renamed unit or a different executable, use `--core-binary /path/to/core` to select the binary actually used by the service. Use matching GeoIP assets and an appropriate configuration path. If the service runs as a separate user, provision a configuration file that it can read before first use; V2Conf creates new files with private permissions and preserves existing mode and ownership.
+
+Each evaluation discards one warm-up request and records five full-download attempts per outbound in the example above. The 900-second wait starts after each evaluation, not at the start of it. A failed attempt counts as 10 seconds for scoring. The EMA uses up to eight evaluations, weighting each observation 1.25 times as much as the previous one. Use `--website` to choose a stable URL you control for consistent measurements.
+
+## Core compatibility and safe updates
+
+Configuration acceptance was tested with Xray 26.11.9 and 26.3.27 and V2Fly 5.53.0 and 4.45.2. An isolated Xray test also verified authenticated probe routing. A passing config test does not prove that a remote server uses matching settings or is reachable.
+
+V2Conf preserves user-supplied protocol and transport fields. Xray 26.11.9 rejects some older settings, including `allowInsecure: true`, legacy HTTP/H2 and QUIC transports, `proxySettings`, and legacy top-level reverse. If affected, consult the [Xray release notes](https://github.com/XTLS/Xray-core/releases) and update the relevant configurations explicitly. Settings that still validate, including deprecated WebSocket, HTTPUpgrade, and gRPC, are not automatically replaced.
+
+V2Conf tests generated configurations with the selected core before replacing the active file. A failed validation leaves the old file in place. If activation fails, V2Conf restores the previous file and attempts to restart the old configuration. An optional invalid outbound may be excluded from the generated candidate only when the core identifies it and no known rule or dependency requires it; V2Conf does not silently fall back to direct routing. GeoIP country availability depends on the installed assets. With `--no-geoip`, V2Conf uses RIPE IPv4 prefixes instead and logs when it cannot load the country rule.
 
 ## Details
 
 V2Conf expects a directory with this structure from you:
-```bash
+```text
 confs/
-├── inbounds  # an "inbounds" directory
-│   └── main_entry.json
-├── outbounds  # an "outbounds" directory
-│   ├── blocked.json
-│   ├── direct.json
-│   ├── trojan_h2.json
-│   ├── trojan_ws_cloudflare.json
-│   ├── vless_h2.json
-│   └── vless_ws_cloudflare.json
-└── rules  # a "rules" directory
-    ├── ir.json
+├── inbounds/
+│   └── local-entry.json
+├── outbounds/
+│   ├── direct.json
+│   ├── blocked.json
+│   └── remote-primary.json
+└── rules/
     └── private.json
-
 ```
-where each inbound, outbound or rule should be saved as a json file (*.json).
-e.g. `main_entry.json`:
+
+Put one object in each `.json` file. JSON5 syntax, including comments and trailing commas, is supported. Each inbound, outbound, and rule file needs a non-empty `tag`; tags must be unique within their respective groups. Include a `freedom` outbound and at least one non-backup outbound eligible for probing. Keep the `rules/` directory even if it is empty. The optional `reverse/` directory is for legacy reverse configurations on cores that still accept them.
+
+For example, `outbounds/direct.json`:
+
 ```json
 {
-  "port": 6060,
-  "protocol": "trojan",
-  "settings": {
-    "clients":
-    ...
+  "tag": "direct",
+  "protocol": "freedom"
+}
 ```
-and **all configs must have a tag!** 
 
-Additionally, you can have a `reverse` directory for reverse proxy configurations, which is not mandatory.
+User routing rules take precedence over the country rule and selected fallback for normal client traffic. At startup, V2Conf uses `--default-outbound` if set, or picks a non-backup outbound. Subsequent evaluations prefer a working primary over working backups. If all outbounds fail, V2Conf uses the first ranked outbound, or the explicit default when `--use-default-when-all-down` is set.
 
-P.S.: Thanks to [Tushar](https://github.com/Mahyar24/V2Conf/pull/2) V2Conf now supports JSON5 format for configs.
+Thanks to [Tushar](https://github.com/Mahyar24/V2Conf/pull/2) for adding JSON5 support.
 
 
 ## Usage
 ```
-usage: v2conf [-h] [-c CONFIG_FILE] [-p PROCESS_NAME] [--country-code COUNTRY_CODE] [--no-geoip] [-t TIMEOUT] [-w WEBSITE] [-n NUM_OF_TRIES]
+usage: v2conf [-h] [-c CONFIG_FILE] [-p PROCESS_NAME] [--core-binary CORE_BINARY]
+              [--country-code COUNTRY_CODE] [--no-geoip] [-t TIMEOUT] [-w WEBSITE] [-n NUM_OF_TRIES]
               [--timeout-penalty TIMEOUT_PENALTY] [--freedom-tag FREEDOM_TAG] [--default-outbound DEFAULT_OUTBOUND] [--use-default-when-all-down]
               [--backup-outbounds BACKUP_OUTBOUNDS] [--ema EMA] [-s SLEEP_TIME] [-l {debug,info,warning,error,none}] [-q | --log-file LOG_FILE]
               [--jalali] [--stats] [--stats-port STATS_PORT] [--sys-only | --users-only] [-v]
@@ -72,6 +79,8 @@ optional arguments:
   -p PROCESS_NAME, --process-name PROCESS_NAME
                         Select the process name, default is 'v2ray'. If you are using 'xray' set it here and in the custom config file path in '-c'
                         flag.
+  --core-binary CORE_BINARY
+                        Path to the executable for a renamed or custom service unit.
   --country-code COUNTRY_CODE
                         Exclude a country from the list of IPs to be routed; default is 'IR'. (ISO 3166-1 alpha-2)
   --no-geoip            Instead of using V2Ray GeoIP database, downloading IPs from 'ripe.net' (more recent IPs but may slow V2Ray)
