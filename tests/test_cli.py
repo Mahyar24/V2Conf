@@ -3,6 +3,7 @@
 import argparse
 import logging
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -61,6 +62,14 @@ def _run_cli(monkeypatch, tmp_path, *extra):
 def test_cli_accepts_valid_arguments(monkeypatch, tmp_path):
     args = _run_cli(monkeypatch, tmp_path)
     assert args.country_code == "IR"
+
+
+def test_cli_core_binary_flag(monkeypatch, tmp_path):
+    args = _run_cli(monkeypatch, tmp_path, "--core-binary", "/usr/bin/xray")
+    assert args.core_binary == Path("/usr/bin/xray")
+    # Default: discovery via the process name (minus '.service') in PATH.
+    default_args = _run_cli(monkeypatch, tmp_path)
+    assert default_args.core_binary is None
 
 
 def test_cli_rejects_bad_ema(monkeypatch, tmp_path):

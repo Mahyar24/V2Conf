@@ -88,6 +88,7 @@ def fixture_args_factory(tmp_path: Path, conf_dir: Path):
             path_conf_dir=conf_dir,
             config_file=tmp_path / "config.json",
             process_name="xray",
+            core_binary=None,
             country_code="IR",
             no_geoip=True,
             timeout=15,

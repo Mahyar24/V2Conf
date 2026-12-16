@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from datetime import datetime, timezone
@@ -36,9 +37,28 @@ from zoneinfo import ZoneInfo
 
 from .configs import (
     PROBE_INBOUND_PREFIX,
-    _make_conf_with_tag,
-    make_conf,
-    write_conf,
+    ConfigSnapshot,
+    ConfSnapshot,
+    build_conf_from_snapshot,
+    definitions_fingerprint,
+    read_config_snapshot,
+    restore_conf,
+    serialize_conf_strict,
+    snapshot_conf,
+    write_conf_bytes,
+)
+from .configs import make_conf as make_conf  # preserved import: predates M2
+from .core import (
+    ConfigRejected,
+    CoreError,
+    CoreInfo,
+    CoreTimeout,
+    RestartFailed,
+    candidate_diagnosis_command,
+    detect_core,
+    isolate_rejected_outbounds,
+    restart_service,
+    validate_config_file,
 )
 from .health import rank_outbounds
 
@@ -279,6 +299,14 @@ def parsing_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--core-binary",
+        default=None,
+        type=Path,
+        help="Path to the real core binary, for renamed or custom service units."
+        " Default: look up the process name (minus a '.service' suffix) in PATH.",
+    )
+
+    parser.add_argument(
         "--country-code",
         help="Exclude a country from the list of IPs to be routed; "
         "default is 'IR'. (ISO 3166-1 alpha-2)",
@@ -429,12 +457,11 @@ def parsing_args() -> argparse.Namespace:
 
 def restart_v2ray(logger: logging.Logger, process_name: str = "v2ray") -> None:
     """
-    Restart V2Ray service. (Systemctl)
-    When `check=True` is passed to `run`, `CalledProcessError` is raised if the
-    exit code was non-zero.
+    Restart the core service via systemctl with a bounded timeout.
+    Raises RestartFailed with a safe message when the restart fails; success
+    is logged only after the command returns.
     """
-    subprocess.run(["systemctl", "restart", process_name], check=True)
-    logger.warning(f"V2Ray ({process_name}) is restarted")
+    restart_service(logger, process_name)
 
 
 def choose_outbound(
@@ -495,11 +522,176 @@ def main() -> None:
     except KeyError as err:
         # Missing per-file tag: friendly, non-sensitive message.
         raise SystemExit(f"v2conf: {err.args[0] if err.args else err}") from None
-    except (OSError, ValueError, subprocess.SubprocessError) as err:
-        # Expected runtime failures only; genuine programmer errors stay
-        # visible. Never surface raw core/subprocess diagnostics that may
-        # contain keys (M2 will provide suitable exception types).
+    except (OSError, ValueError, subprocess.SubprocessError, CoreError) as err:
+        # Expected runtime failures only (core errors carry safe classified
+        # messages); genuine programmer errors stay visible. Raw core
+        # diagnostics are never surfaced here.
         raise SystemExit(f"v2conf: {err}") from None
+
+
+def _preflight_candidate(
+    core: CoreInfo, data: bytes, known_outbound_tags: set[str]
+) -> Optional[ConfigRejected]:
+    """
+    Validate the exact serialized candidate bytes with the real core in a
+    private temporary subdirectory (a .json file the service cannot glob from
+    a confdir). Returns None when accepted, otherwise the safe ConfigRejected
+    with a placeholder diagnosis command (the temp file is deleted).
+    """
+    with tempfile.TemporaryDirectory(prefix="v2conf-preflight-") as work_dir:
+        candidate = Path(work_dir) / "candidate.json"
+        candidate.write_bytes(data)
+        try:
+            validate_config_file(
+                core, candidate, known_outbound_tags=known_outbound_tags
+            )
+            return None
+        except ConfigRejected as err:
+            # The preflight temp file is deleted; surface an explicit
+            # placeholder command for a separately generated candidate
+            # instead of a dead path or the active config.
+            return ConfigRejected(err.detail, candidate_diagnosis_command(core))
+
+
+def _prepare_candidate(
+    args: argparse.Namespace,
+    core: CoreInfo,
+    logger: logging.Logger,
+    snapshot: ConfigSnapshot,
+    outbound_tag: Optional[str],
+    *,
+    cold_start: bool,
+) -> tuple[dict, bytes, str, ConfigSnapshot]:
+    """
+    Build the candidate, serialize it once (strict JSON) and preflight those
+    exact bytes with the real core before any replacement. On rejection,
+    quarantine is attempted only with unambiguous anchored tag evidence; the
+    accepted snapshot (after any quarantine) and its exact serialized bytes
+    are returned together so activation installs the validated bytes
+    unchanged.
+
+    `cold_start` marks a startup with no explicit tag: after quarantine
+    removed the chosen outbound, the builder reselects a fresh random primary
+    via build_conf_from_snapshot(..., None). For a requested switch (tag
+    originally not None) whose target became invalid, the refused candidate
+    is left unapplied (ConfigRejected) and the active config stays.
+    """
+    conf, outbound_tag = build_conf_from_snapshot(args, logger, snapshot, outbound_tag)
+    while True:
+        data = serialize_conf_strict(conf)
+        known_outbound_tags = set(snapshot.outbounds) | set(snapshot.portal_tags)
+        rejection = _preflight_candidate(core, data, known_outbound_tags)
+        if rejection is None:
+            return conf, data, outbound_tag, snapshot
+        isolated = isolate_rejected_outbounds(
+            core, args, logger, snapshot, rejection.detail
+        )
+        if isolated is None:
+            raise rejection
+        snapshot, removed = isolated
+        if outbound_tag in removed:
+            if not cold_start:
+                # Requested switch target became invalid: keep active and do
+                # not replace with an unrelated route.
+                raise rejection
+            conf, outbound_tag = build_conf_from_snapshot(args, logger, snapshot, None)
+        else:
+            conf, outbound_tag = build_conf_from_snapshot(
+                args, logger, snapshot, outbound_tag
+            )
+
+
+def _rollback_after_restart_failure(
+    args: argparse.Namespace,
+    logger: logging.Logger,
+    snapshot: ConfSnapshot,
+    err: RestartFailed,
+) -> None:
+    """
+    Roll back after a restart failure: restore the previous bytes and mode
+    exactly, or remove the newly installed file when none existed. Attempts
+    the old service restart once when a previous config existed. Raises
+    SystemExit surfacing both failures when the old-service restart also
+    fails; returns when recovered (or when cleanup was complete).
+    """
+    try:
+        restore_conf(snapshot)
+    except OSError as restore_err:
+        raise SystemExit(
+            f"v2conf: restart failed ({err}); rollback also failed ({restore_err})"
+        ) from None
+    if not snapshot.existed:
+        logger.warning(
+            "Restart failed; the newly installed configuration was removed "
+            "(no previous file existed)"
+        )
+        return
+    try:
+        restart_service(logger, args.process_name)
+    except RestartFailed as retry_err:
+        raise SystemExit(
+            f"v2conf: restart failed ({err}); previous configuration restored, "
+            f"but the service restart failed again ({retry_err})"
+        ) from None
+    logger.warning(
+        "Restart failed; previous configuration restored and service restarted"
+    )
+
+
+def _restore_after_interruption(
+    args: argparse.Namespace, logger: logging.Logger, snapshot: ConfSnapshot
+) -> None:
+    """
+    Ctrl-C during restart: the systemd job may already have been submitted.
+    Restore the old bytes, then make the same bounded old-service restart
+    attempt as other failures (only when a previous config existed). Rollback
+    failures are reported, never hidden; the caller still exits 130.
+    """
+    try:
+        restore_conf(snapshot)
+    except OSError as err:
+        logger.error(f"Rollback after interruption failed: {err}")
+        return
+    if not snapshot.existed:
+        logger.warning(
+            "Interruption; the newly installed configuration was removed "
+            "(no previous file existed)"
+        )
+        return
+    try:
+        restart_service(logger, args.process_name)
+    except RestartFailed as err:
+        logger.warning(
+            f"Interruption; previous configuration restored, but the service "
+            f"restart failed again ({err})"
+        )
+        return
+    logger.warning(
+        "Interruption; previous configuration restored and service restarted"
+    )
+
+
+def _activate(args: argparse.Namespace, logger: logging.Logger, data: bytes) -> None:
+    """
+    Snapshot the resolved active target once (bytes + metadata), write the
+    pre-validated bytes over exactly that target reusing the snapshot's
+    metadata (no second resolution of a potentially changed symlink), then
+    restart. A failed validation/write never reaches here (validation happens
+    before this). Restart failure rolls back exactly and attempts the old
+    service restart once; unrecoverable outcomes surface both failures as
+    SystemExit. Ctrl-C during restart restores the old bytes and makes the
+    same bounded old-service restart attempt.
+    """
+    snapshot = snapshot_conf(args.config_file)
+    write_conf_bytes(snapshot, data)
+    try:
+        restart_service(logger, args.process_name)
+    except RestartFailed as err:
+        _rollback_after_restart_failure(args, logger, snapshot, err)
+        raise
+    except KeyboardInterrupt:
+        _restore_after_interruption(args, logger, snapshot)
+        raise
 
 
 def _run() -> None:
@@ -511,30 +703,45 @@ def _run() -> None:
     if args.timeout_penalty:
         logger.info(f"Using '{args.timeout_penalty:.2f}' as timeout penalty")
 
-    # At the first run, we will make a naive configuration file.
-    # An explicit default outbound is honored (even as a backup); otherwise a
-    # random non-backup candidate is chosen. The actual startup route is
-    # tracked so the first checkup does not restart on the same selection.
+    # Discover the core binary separately from the service unit and detect
+    # its identity before touching any configuration file.
+    core = detect_core(args.process_name, args.core_binary)
+    logger.info(f"Using {core.name} {core.version} ({core.binary})")
+
+    # At the first run, we will make a naive configuration file. An explicit
+    # default outbound is honored (even as a backup); otherwise a random
+    # non-backup candidate is chosen. The actual startup route is tracked so
+    # the first checkup does not restart on the same selection.
     if args.default_outbound:
         logger.info(f"Using the default outbound: {args.default_outbound!r}")
-    conf, chosen_outbound = _make_conf_with_tag(args, logger, args.default_outbound)
-    write_conf(args.config_file, conf)
+    snapshot = read_config_snapshot(args.path_conf_dir)
+    conf, data, chosen_outbound, accepted_snapshot = _prepare_candidate(
+        args,
+        core,
+        logger,
+        snapshot,
+        args.default_outbound,
+        cold_start=args.default_outbound is None,
+    )
+    _activate(args, logger, data)
+    active_conf = conf
+    previous_outbound = chosen_outbound
+    # Definition identity comes from the actually accepted snapshot (after
+    # any quarantine).
+    fingerprint = definitions_fingerprint(accepted_snapshot)
     logger.info("Naive configuration file is written")
-
+    # Stats announcement only after activation succeeds.
     if args.stats:
         logger.info(f"Traffic statistics is available at '127.0.0.1:{args.stats_port}'")
 
-    restart_v2ray(logger, args.process_name)
-
     time.sleep(30)
-
-    previous_outbound: Optional[str] = chosen_outbound
 
     # Saving records in case of an ema flag
     historical_results: list[dict[str, tuple[int, float]]] = []
 
     while True:
-        # Ranking outbound performances.
+        # Ranking outbound performances. Probe metadata matches the actual
+        # active config after activation.
         ranked_outbounds, historical_results = asyncio.run(
             rank_outbounds(
                 historical_results,
@@ -542,25 +749,58 @@ def _run() -> None:
                 logger,
                 http_inbounds=[
                     inbound
-                    for inbound in conf["inbounds"]
+                    for inbound in active_conf["inbounds"]
                     if str(inbound.get("tag", "")).startswith(PROBE_INBOUND_PREFIX)
                 ],
             )
         )
 
-        # Change and restart if new outbound is different, or we're cold starting.
+        # Change and restart only when the new outbound differs from the
+        # actual active route.
         chosen_outbound = choose_outbound(
             ranked_outbounds, historical_results, args, logger
         )
         if chosen_outbound != previous_outbound:
-            # Make the new configuration file and set all inbounds to the best inbound.
-            conf = make_conf(args, logger, chosen_outbound)
-            # Write the new configuration file.
-            write_conf(args.config_file, conf)
-            logger.info("New configuration file is written")
-            # Restarting to apply the new configuration file.
-            restart_v2ray(logger, args.process_name)
-            previous_outbound = chosen_outbound
+            try:
+                # Preserve the re-read of user config when selection changes
+                # (legacy behavior).
+                new_snapshot = read_config_snapshot(args.path_conf_dir)
+                new_conf, new_data, new_tag, accepted = _prepare_candidate(
+                    args,
+                    core,
+                    logger,
+                    new_snapshot,
+                    chosen_outbound,
+                    cold_start=False,
+                )
+                _activate(args, logger, new_data)
+                # Activation succeeded: update history and definition
+                # identity from the accepted snapshot only; a rejected
+                # candidate cannot mutate them.
+                new_fingerprint = definitions_fingerprint(accepted)
+                if new_fingerprint != fingerprint:
+                    # Definitions changed for existing tags: stale history
+                    # must not decide the next selection.
+                    historical_results = []
+                    fingerprint = new_fingerprint
+                    logger.info(
+                        "Outbound definitions changed; resetting evaluation history"
+                    )
+                active_conf = new_conf
+                previous_outbound = new_tag
+                logger.info("New configuration file is written")
+            except RestartFailed:
+                # Restart failed but recovery completed (unrecoverable cases
+                # surface SystemExit from the rollback): keep the previous
+                # active config/choice and retry at the next evaluation.
+                logger.info(
+                    f"Keeping previous configuration and route ({previous_outbound!r})"
+                )
+            except (ConfigRejected, CoreTimeout, ValueError, KeyError, OSError) as err:
+                # Expected runtime re-read/validation/fs failures: the old
+                # route remains valid, so keep the in-memory active state and
+                # retry at the next evaluation (no restart happened).
+                logger.error(f"Keeping previous route {previous_outbound!r}: {err}")
         else:
             logger.info(f"Keeping same configurations ({previous_outbound})")
 

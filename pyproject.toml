@@ -48,17 +48,6 @@ python_version = "3.9"
 # Static analysis target; the package supports Python 3.9+.
 py-version = "3.9"
 
-[tool.pylint."messages control"]
-# Redundant with Ruff (E9 parse errors, F821 undefined names). Advisory
-# diagnostics are explained in the maintenance PROGRESS instead of being
-# silenced: C0415 lazy jdatetime imports (optional-dep pattern), W1203
-# f-string logging (pre-existing codebase style), R09xx complexity on
-# preserved public signatures.
-disable = [
-    "syntax-error",
-    "undefined-variable",
-]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

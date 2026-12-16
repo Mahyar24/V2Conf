@@ -8,14 +8,19 @@ Mahyar@Mahyar24.com, Sun Nov 13 2022
 """
 
 import argparse
+import hashlib
 import io
 import json
 import logging
 import math
+import os
 import random
 import re
 import secrets
 import socket
+import stat
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Optional, Union
 
@@ -696,6 +701,125 @@ def make_rules(
     )
 
 
+@dataclass(frozen=True)
+class ConfigSnapshot:
+    """
+    One consistent read of the user configuration layout. Quarantine rebuilds
+    and rule building reuse this snapshot; files are not re-read between
+    removing and revalidating.
+    """
+
+    path: Path
+    inbounds: dict[str, dict]
+    outbounds: dict[str, dict]
+    reverses: dict[str, list[dict]]
+    portal_tags: list[str]
+    user_rules: dict[str, dict]
+
+
+def read_config_snapshot(path: Path) -> ConfigSnapshot:
+    """
+    Read inbounds, outbounds, reverses and user rules once into a snapshot.
+    """
+    inbounds = read_inbounds(path)
+    outbounds = read_outbounds(path)
+    reverses, portal_tags = read_reverses(path)
+    user_rules = read_rules(path)
+    return ConfigSnapshot(
+        path=path,
+        inbounds=inbounds,
+        outbounds=outbounds,
+        reverses=reverses,
+        portal_tags=portal_tags,
+        user_rules=user_rules,
+    )
+
+
+def definitions_fingerprint(snapshot: ConfigSnapshot) -> str:
+    """
+    Canonical fingerprint of the user configuration definitions (inbounds,
+    outbounds and reverses). Generated probe ports/credentials are not part
+    of it (they are created after this snapshot), so regenerating them does
+    not reset EMA history; edited user definitions do. Including all inbound
+    definitions is a deliberate conservative comparison: user inbound reverse
+    declarations and ports are definition changes.
+    """
+    payload = {
+        "inbounds": snapshot.inbounds,
+        "outbounds": snapshot.outbounds,
+        "reverses": snapshot.reverses,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _contains_exact_string(value: Any, tag: str) -> bool:
+    """
+    Exact-string membership scan (no substring matching, never driven by core
+    error text). Used as a conservative quarantine safeguard.
+    """
+    if isinstance(value, str):
+        return value == tag
+    if isinstance(value, dict):
+        return any(_contains_exact_string(item, tag) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_exact_string(item, tag) for item in value)
+    return False
+
+
+def _referenced_elsewhere(snapshot: ConfigSnapshot, tag: str) -> bool:
+    """
+    True when the tag appears verbatim in any other user structure: rules,
+    inbounds (including VLESS reverse declarations), reverses, or other
+    outbounds' chaining/opaque fields. Dynamic references unknown to V2Conf
+    are covered only when they appear verbatim; that scope is deliberate.
+    """
+    if any(_contains_exact_string(rule, tag) for rule in snapshot.user_rules.values()):
+        return True
+    if any(
+        _contains_exact_string(inbound, tag) for inbound in snapshot.inbounds.values()
+    ):
+        return True
+    if _contains_exact_string(snapshot.reverses, tag):
+        return True
+    for other_tag, outbound in snapshot.outbounds.items():
+        if other_tag == tag:
+            continue
+        if _contains_exact_string(outbound, tag):
+            return True
+    return False
+
+
+def quarantine_eligible_tags(
+    args: argparse.Namespace, snapshot: ConfigSnapshot
+) -> set[str]:
+    """
+    Outbounds that may be quarantined: ordinary evaluated candidates only.
+    Skipped: freedom/blackhole definitions (including the selected Freedom),
+    the first concrete outbound (the implicit core fallback must not change on
+    removal), explicit default/backup selections, and anything referenced
+    verbatim elsewhere (peer dependencies included).
+    """
+    outbounds = snapshot.outbounds
+    first_tag = next(iter(outbounds), None)
+    eligible: set[str] = set()
+    for tag, outbound in outbounds.items():
+        protocol = str(outbound.get("protocol", "")).lower()
+        if protocol in ("freedom", "blackhole"):
+            continue
+        if tag == first_tag:
+            continue
+        if tag == args.default_outbound:
+            continue
+        if tag in args.backup_outbounds:
+            continue
+        if _referenced_elsewhere(snapshot, tag):
+            continue
+        eligible.add(tag)
+    return eligible
+
+
 def _make_conf_with_tag(
     args: argparse.Namespace,
     logger: logging.Logger,
@@ -706,12 +830,28 @@ def _make_conf_with_tag(
     Cold start picks a random non-backup candidate when no explicit tag is
     given; an explicit tag is honored even when it is a backup.
     """
-    inbounds = read_inbounds(args.path_conf_dir)
+    snapshot = read_config_snapshot(args.path_conf_dir)
+    return build_conf_from_snapshot(args, logger, snapshot, outbound_tag)
+
+
+def build_conf_from_snapshot(
+    args: argparse.Namespace,
+    logger: logging.Logger,
+    snapshot: ConfigSnapshot,
+    outbound_tag: Optional[str] = None,
+) -> tuple[dict, str]:
+    """
+    Build the configuration from a config snapshot and report the outbound
+    actually selected for it. All validation (namespaces, references, rules,
+    backup/default membership, ports) is performed here.
+    """
+    inbounds = snapshot.inbounds
     logger.info(f"Read {len(inbounds)} inbounds")
     inbounds_used_ports = _used_inbound_ports(inbounds)
 
-    outbounds = read_outbounds(args.path_conf_dir)
-    reverses_conf, portal_tags = read_reverses(args.path_conf_dir)
+    outbounds = snapshot.outbounds
+    reverses_conf = snapshot.reverses
+    portal_tags = snapshot.portal_tags
 
     if reverses_conf:
         # Adding logger info for reverses, but maybe portals or bridges keys are non-existent.
@@ -756,8 +896,9 @@ def _make_conf_with_tag(
         )
 
     _validate_outbound_references(outbounds, known_outbound_tags)
-    # Read user rules once into a snapshot shared by validation and building.
-    user_rules = read_rules(args.path_conf_dir)
+    # The user-rule snapshot was read once and is shared by validation and
+    # rule building.
+    user_rules = snapshot.user_rules
     _validate_user_rules(user_rules, known_outbound_tags)
 
     # We should only make http inbounds for the outbounds that are not freedom or blackhole.
@@ -890,9 +1031,163 @@ def make_conf(
     return conf
 
 
+def serialize_conf_strict(conf: dict) -> bytes:
+    """
+    Strict JSON serialization (allow_nan=False) used by every writer: one
+    serialization per write/activation, so preflight and install share bytes.
+    """
+    return json.dumps(conf, indent=4, allow_nan=False).encode("utf-8")
+
+
+def _stage_and_replace(
+    target: Path,
+    data: bytes,
+    mode: Optional[int] = None,
+    uid: Optional[int] = None,
+    gid: Optional[int] = None,
+) -> None:
+    """
+    Write bytes through a sibling temp file (non-.json name, restrictive 0600
+    for new files), preserving the existing mode/ownership, then fsync and
+    atomically os.replace. Ownership is compared and restored with fchown only
+    when needed (fchmod afterwards, since chown can clear setuid/setgid bits);
+    when existing protection cannot be preserved, the target is left
+    unaltered. On any error the temp is removed and the target is untouched.
+    Standard metadata preservation only; no locking/SELinux machinery.
+    """
+    parent = target.parent
+    fd, temp_name = tempfile.mkstemp(
+        dir=str(parent), prefix=f".{target.name}.", suffix=".tmp"
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            if uid is not None and gid is not None:
+                temp_info = os.fstat(fd)
+                if temp_info.st_uid != uid or temp_info.st_gid != gid:
+                    try:
+                        os.fchown(fd, uid, gid)
+                    except OSError as err:
+                        raise OSError(
+                            f"cannot preserve ownership of {target!s}: "
+                            f"{err.strerror or err}"
+                        ) from None
+            file.write(data)
+            # Buffered writes must reach the OS before fchmod/fsync, so the
+            # fsync observes the actual bytes (not a zero-length file).
+            file.flush()
+            if mode is not None:
+                os.fchmod(fd, mode)
+            os.fsync(file.fileno())
+        os.replace(temp_path, target)
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_target(path: Path) -> tuple[Path, bool]:
+    """
+    Resolve the write/snapshot target: symlinks are preserved by acting on the
+    resolved regular target, never the link; non-regular targets are never
+    overwritten. Returns (target, existed).
+    """
+    if path.is_symlink():
+        resolved = Path(os.path.realpath(path))
+    else:
+        resolved = path
+    if resolved.exists() and not resolved.is_file():
+        raise ValueError(f"refusing to overwrite non-regular target {resolved}")
+    return resolved, resolved.exists()
+
+
 def write_conf(path: Path, conf: dict) -> None:
     """
-    Rewrite the configuration file.
+    Rewrite the configuration file atomically: strict JSON is serialized once
+    per write, staged in a sibling temp file (non-.json name), fsynced, then
+    os.replace. New files get restrictive mode; replacing preserves the
+    existing mode and ownership (failing safely when protection cannot be
+    preserved). Symlinks are preserved by replacing the resolved regular
+    target; failures leave the original intact and remove the temp.
     """
-    with open(path, "w", encoding="utf-8") as file:
-        json.dump(conf, file, indent=4)
+    data = serialize_conf_strict(conf)
+    target, existed = _resolve_target(path)
+    mode: Optional[int] = None
+    uid: Optional[int] = None
+    gid: Optional[int] = None
+    if existed:
+        info = target.stat()
+        mode = stat.S_IMODE(info.st_mode)
+        uid, gid = info.st_uid, info.st_gid
+    _stage_and_replace(target, data, mode=mode, uid=uid, gid=gid)
+
+
+@dataclass(frozen=True)
+class ConfSnapshot:
+    """Existing bytes and metadata of the active config, for exact rollback."""
+
+    target: Path
+    existed: bool
+    data: Optional[bytes] = None
+    mode: Optional[int] = None
+    uid: Optional[int] = None
+    gid: Optional[int] = None
+
+
+def snapshot_conf(path: Path) -> ConfSnapshot:
+    """
+    Snapshot the existing config bytes and metadata before a replacement.
+    """
+    target, existed = _resolve_target(path)
+    if not existed:
+        return ConfSnapshot(target=target, existed=False)
+    info = target.stat()
+    return ConfSnapshot(
+        target=target,
+        existed=True,
+        data=target.read_bytes(),
+        mode=stat.S_IMODE(info.st_mode),
+        uid=info.st_uid,
+        gid=info.st_gid,
+    )
+
+
+def restore_conf(snapshot: ConfSnapshot) -> None:
+    """
+    Restore the active config exactly: previous bytes and mode when it existed,
+    or remove the newly installed file. Raises when the restore cannot be
+    completed (the caller surfaces it as fatal).
+    """
+    if not snapshot.existed:
+        try:
+            snapshot.target.unlink()
+        except FileNotFoundError:
+            return  # already removed; cleanup complete
+        return
+    if snapshot.data is None:
+        raise ValueError("snapshot has no data to restore")
+    _stage_and_replace(
+        snapshot.target,
+        snapshot.data,
+        mode=snapshot.mode,
+        uid=snapshot.uid,
+        gid=snapshot.gid,
+    )
+
+
+def write_conf_bytes(snapshot: ConfSnapshot, data: bytes) -> None:
+    """
+    Write pre-serialized, pre-validated bytes over the snapshotted target,
+    reusing the snapshot's mode/ownership metadata (no second resolution or
+    stat of the path). Activation replaces exactly the target that was
+    snapshotted; a potentially changed symlink is never re-resolved.
+    """
+    _stage_and_replace(
+        snapshot.target,
+        data,
+        mode=snapshot.mode,
+        uid=snapshot.uid,
+        gid=snapshot.gid,
+    )
