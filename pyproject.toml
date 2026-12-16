@@ -18,20 +18,50 @@ python = "^3.9"
 requests = "^2.28.1"
 aiohttp = "3.12.14"
 jdatetime = "^4.1.0"
-json5kit = "^0.3.2"
-
-[tool.poetry.dev-dependencies]
-mypy = "^0.990"
-black = "^22.10.0"
-isort = "^5.10.1"
-pylint = "^2.15.5"
-types-requests = "^2.28.11"
+json5 = ">=0.12.1,<0.13"
 
 [tool.poetry.scripts]
 v2conf = "v2conf.__main__:main"
 
 [tool.poetry.group.dev.dependencies]
 types-requests = "^2.31.0.2"
+ruff = "~0.15.0"
+mypy = "~1.19.1"
+pylint = [
+    { version = "3.3.9", python = ">=3.9,<3.10" },
+    { version = "~4.0.0", python = ">=3.10,<4.0" },
+]
+pytest = "~8.4.0"
+pytest-cov = "~7.0.0"
+pytest-asyncio = "~1.2.0"
+
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.mypy]
+python_version = "3.9"
+
+[tool.pylint.main]
+# Static analysis target; the package supports Python 3.9+.
+py-version = "3.9"
+
+[tool.pylint."messages control"]
+# Redundant with Ruff (E9 parse errors, F821 undefined names). Advisory
+# diagnostics are explained in the maintenance PROGRESS instead of being
+# silenced: C0415 lazy jdatetime imports (optional-dep pattern), W1203
+# f-string logging (pre-existing codebase style), R09xx complexity on
+# preserved public signatures.
+disable = [
+    "syntax-error",
+    "undefined-variable",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
 
 [build-system]
 requires = ["poetry-core>=1.0.0"]

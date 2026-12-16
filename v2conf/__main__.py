@@ -20,17 +20,26 @@ Mahyar@Mahyar24.com, Sun Nov 13 2022
 import argparse
 import asyncio
 import logging
+import math
 import os
 import re
 import subprocess
+import sys
 import textwrap
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from time import struct_time
 from typing import Optional
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from .configs import make_conf, write_conf
+from .configs import (
+    PROBE_INBOUND_PREFIX,
+    _make_conf_with_tag,
+    make_conf,
+    write_conf,
+)
 from .health import rank_outbounds
 
 __version__ = "0.2.0"
@@ -43,9 +52,10 @@ __pypi__ = "https://PyPI.org/project/V2Conf"
 
 def check_requirements() -> None:
     """
-    Assert if a user is running the script with root privileges.
+    Require root privileges; fail concisely instead of asserting.
     """
-    assert os.getuid() == 0, "You must have super user permissions to run this program."
+    if os.getuid() != 0:
+        raise SystemExit("You must have super user permissions to run this program.")
 
 
 def tehran_time(*_, **__) -> time.struct_time:
@@ -76,28 +86,65 @@ def tehran_time(*_, **__) -> time.struct_time:
     )
 
 
+class _JalaliFormatter(logging.Formatter):
+    """
+    Formatter converting each record's own epoch timestamp to Jalali
+    (Tehran time), instead of mutating global logging state.
+    """
+
+    def formatTime(
+        self, record: logging.LogRecord, datefmt: Optional[str] = None
+    ) -> str:
+        try:
+            import jdatetime  # type: ignore
+        except ImportError as err:
+            raise ImportError(
+                "Please install `jdatetime` module to use Jalali date-time for logging"
+            ) from err
+
+        tehran = datetime.fromtimestamp(record.created, tz=timezone.utc).astimezone(
+            ZoneInfo("Asia/Tehran")
+        )
+        jalali_dt = jdatetime.datetime.fromgregorian(
+            datetime=tehran.replace(tzinfo=None)
+        )
+        return jalali_dt.strftime(datefmt or self.datefmt or "%Y-%m-%d %H:%M:%S")
+
+
 def make_logger(args: argparse.Namespace) -> logging.Logger:
     """
-    Make a logger and return it.
+    Make the V2Conf logger: own handlers on an owned logger, no global
+    logging changes, no duplicate handlers on repeated calls.
     """
-    logging.raiseExceptions = False
-    if args.jalali:
-        logging.Formatter.converter = tehran_time
-
-    logger = logging.getLogger(os.path.basename(__file__))
+    logger = logging.getLogger("v2conf")
     logger.setLevel(logging.INFO)
+    logger.propagate = False
+    # Replace handlers on repeated calls instead of leaking duplicates.
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
 
-    handler_formatter = logging.Formatter(
-        "%(asctime)s:%(levelname)s:%(message)s.", datefmt="%Y-%m-%d %H:%M:%S"
-    )
+    if args.jalali:
+        formatter: logging.Formatter = _JalaliFormatter(
+            "%(asctime)s:%(levelname)s:%(message)s.", datefmt="%Y-%m-%d %H:%M:%S"
+        )
+    else:
+        formatter = logging.Formatter(
+            "%(asctime)s:%(levelname)s:%(message)s.", datefmt="%Y-%m-%d %H:%M:%S"
+        )
 
-    stdout_handler = logging.StreamHandler()
-    stdout_handler.setFormatter(handler_formatter)
+    stdout_handler = logging.StreamHandler(sys.stdout)
+    stdout_handler.setFormatter(formatter)
     logger.addHandler(stdout_handler)
 
     if not args.quiet:
-        file_handler = logging.FileHandler(args.log_file)
-        file_handler.setFormatter(handler_formatter)
+        try:
+            file_handler = logging.FileHandler(args.log_file)
+        except OSError as err:
+            raise SystemExit(
+                f"Cannot open V2Conf log file {args.log_file!r}: {err}"
+            ) from None
+        file_handler.setFormatter(formatter)
         logger.addHandler(file_handler)
 
     return logger
@@ -105,19 +152,37 @@ def make_logger(args: argparse.Namespace) -> logging.Logger:
 
 def validate_url(text: str) -> bool:
     """
-    Check if the text is a valid http(s) URL.
+    Check if the text is a valid http(s) URL: hostname, IPv4 or IPv6 host,
+    optional sane port, no whitespace. No external lookup is performed.
     """
-    pattern = re.compile(
-        r"^(http)s?://"
-        r"(?:(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:[A-Z]{2,6}\.?|[A-Z0-9-]{2,}\.?)|"
-        r"localhost|"
-        r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})"
-        r"(?::\d+)?"
-        r"(?:/?|[/?]\S+)$",
-        re.IGNORECASE,
-    )
+    if not text or any(character.isspace() for character in text):
+        return False
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+        hostname = parts.hostname
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    if not hostname:
+        return False
+    return port is None or 0 < port <= 65535
 
-    return bool(re.match(pattern, text))
+
+def _parse_ema(text: str) -> tuple[float, float]:
+    parts = [part.strip() for part in text.split(",")]
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(
+            "EMA needs exactly two comma-separated numbers, e.g. '10,2.5'."
+        )
+    try:
+        window, smoothing = (float(part) for part in parts)
+    except ValueError:
+        raise argparse.ArgumentTypeError("EMA values must be numbers.") from None
+    if not (math.isfinite(window) and math.isfinite(smoothing)):
+        raise argparse.ArgumentTypeError("EMA values must be finite numbers.")
+    return (window, smoothing)
 
 
 def checking_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
@@ -131,11 +196,28 @@ def checking_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
         parser.error(
             f"The directory you entered {args.path_conf_dir!r} is not a valid directory."
         )
+    if args.num_of_tries < 1:
+        parser.error("--num-of-tries must be a positive integer.")
+    if args.timeout < 1:
+        parser.error("--timeout must be a positive number of seconds.")
+    if args.sleep_time < 0:
+        parser.error("--sleep-time must not be negative.")
+    if not 1 <= args.stats_port <= 65535:
+        parser.error("--stats-port must be between 1 and 65535.")
+    if args.timeout_penalty is not False and args.timeout_penalty is not None:
+        penalty = float(args.timeout_penalty)
+        if not math.isfinite(penalty) or penalty < 0:
+            parser.error(
+                "--timeout-penalty must be a finite non-negative number (0 disables it)."
+            )
     if args.ema:
-        if args.ema[0] <= 1:
+        window, smoothing = args.ema
+        if window <= 1 or window != int(window):
             parser.error("EMA first value must be an integer greater than 1.")
-        if args.ema[1] <= 0:
-            parser.error("EMA second value must be a float greater than 0.")
+        if smoothing <= 0:
+            parser.error("EMA second value must be a number greater than 0.")
+    if not re.fullmatch(r"[A-Z]{2}", args.country_code or ""):
+        parser.error("--country-code must be an ISO 3166-1 alpha-2 code (two letters).")
 
     # When args.starts_port is not default and the --stats flag is not enabled.
     if args.stats_port != 10_085 and not args.stats:
@@ -276,7 +358,7 @@ def parsing_args() -> argparse.Namespace:
         help="Instead of choosing OutBound based on latest evaluation, "
         "rank based on exponential moving average of last Nth tests and smoothing variable."
         " (e.g. --ema 10,2.5) DISABLED by default.",
-        type=lambda x: tuple(map(float, x.split(","))),
+        type=_parse_ema,
         default=False,
     )
 
@@ -362,68 +444,80 @@ def choose_outbound(
     logger: logging.Logger,
 ) -> str:
     """
-    if no backup outbounds are specified, return the best outbound,
-    otherwise, if all other outbounds are down, return the best backup outbound.
+    Choose the outbound to activate.
+    When every latest evaluation fully failed, `--use-default-when-all-down`
+    selects the explicit default; otherwise the first ranked outbound is used.
+    Otherwise the best ranked latest-live primary wins, falling back to the
+    best ranked latest-live backup. A fully failed route never wins while a
+    live option exists in the eligible pool, even if it ranks higher.
     """
     latest_results = historical_results[-1]
-    # If the number of failures for all outbounds are equal to the number of tries,
-    # Then all outbounds are down.
-    if args.use_default_when_all_down and (
-        min(v[0] for v in latest_results.values()) == args.num_of_tries
-    ):
-        logger.warning(
-            f"All outbounds are down, using the default outbound: {args.default_outbound!r}"
-        )
-        return args.default_outbound
+    num_of_tries = args.num_of_tries
 
-    if not args.backup_outbounds:
+    all_down = all(row[0] >= num_of_tries for row in latest_results.values())
+    if all_down:
+        if args.use_default_when_all_down:
+            logger.warning(
+                f"All outbounds are down, using the default outbound: "
+                f"{args.default_outbound!r}"
+            )
+            return args.default_outbound
+        logger.warning(
+            f"All outbounds are down, using the first ranked outbound: "
+            f"{ranked_outbounds[0]!r}"
+        )
         return ranked_outbounds[0]
 
-    # if all non-backup outbounds are down, return the best backup outbound.
-    if (
-        min(v[0] for k, v in latest_results.items() if k not in args.backup_outbounds)
-        == args.num_of_tries
-    ):
-        # Filter out the backup outbounds from the ranked outbounds.
-        backup_outbounds = [
-            outbound
-            for outbound in ranked_outbounds
-            if outbound in args.backup_outbounds
-        ]
-        logger.warning(
-            f"All non-backup outbounds are down, using "
-            f"the best backup outbound: {backup_outbounds[0]!r}"
-        )
-        return backup_outbounds[0]
-    # If all non-backup outbounds are not down, return the best non-backup outbound.
-    return [
-        outbound
-        for outbound in ranked_outbounds
-        if outbound not in args.backup_outbounds
-    ][0]
-
-    # Check to see
+    backups = set(args.backup_outbounds)
+    live_ranked = [
+        tag
+        for tag in ranked_outbounds
+        if tag in latest_results and latest_results[tag][0] < num_of_tries
+    ]
+    primaries = [tag for tag in live_ranked if tag not in backups]
+    if primaries:
+        return primaries[0]
+    logger.warning(
+        "All non-backup outbounds are down, using the best backup outbound: "
+        f"{live_ranked[0]!r}"
+    )
+    return live_ranked[0]
 
 
 def main() -> None:
     """
     Main function.
     """
-    check_requirements()
+    try:
+        _run()
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    except KeyError as err:
+        # Missing per-file tag: friendly, non-sensitive message.
+        raise SystemExit(f"v2conf: {err.args[0] if err.args else err}") from None
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        # Expected runtime failures only; genuine programmer errors stay
+        # visible. Never surface raw core/subprocess diagnostics that may
+        # contain keys (M2 will provide suitable exception types).
+        raise SystemExit(f"v2conf: {err}") from None
 
+
+def _run() -> None:
+    # Help/version are handled by argparse before the runtime permission check.
     args = parsing_args()
+    check_requirements()
     logger = make_logger(args)
 
     if args.timeout_penalty:
         logger.info(f"Using '{args.timeout_penalty:.2f}' as timeout penalty")
 
     # At the first run, we will make a naive configuration file.
-    # And all inbounds will route to a randomly selected outbound.
+    # An explicit default outbound is honored (even as a backup); otherwise a
+    # random non-backup candidate is chosen. The actual startup route is
+    # tracked so the first checkup does not restart on the same selection.
     if args.default_outbound:
         logger.info(f"Using the default outbound: {args.default_outbound!r}")
-    # If the user did not specify a default outbound, args.default_outbound will be None.
-    # If so, we will use a random outbound.
-    conf = make_conf(args, logger, outbound_tag=args.default_outbound)
+    conf, chosen_outbound = _make_conf_with_tag(args, logger, args.default_outbound)
     write_conf(args.config_file, conf)
     logger.info("Naive configuration file is written")
 
@@ -434,7 +528,7 @@ def main() -> None:
 
     time.sleep(30)
 
-    previous_outbound: Optional[str] = None
+    previous_outbound: Optional[str] = chosen_outbound
 
     # Saving records in case of an ema flag
     historical_results: list[dict[str, tuple[int, float]]] = []
@@ -449,7 +543,7 @@ def main() -> None:
                 http_inbounds=[
                     inbound
                     for inbound in conf["inbounds"]
-                    if inbound["tag"].startswith("inbound-http-test-")
+                    if str(inbound.get("tag", "")).startswith(PROBE_INBOUND_PREFIX)
                 ],
             )
         )
@@ -458,7 +552,7 @@ def main() -> None:
         chosen_outbound = choose_outbound(
             ranked_outbounds, historical_results, args, logger
         )
-        if previous_outbound is None or chosen_outbound != previous_outbound:
+        if chosen_outbound != previous_outbound:
             # Make the new configuration file and set all inbounds to the best inbound.
             conf = make_conf(args, logger, chosen_outbound)
             # Write the new configuration file.
